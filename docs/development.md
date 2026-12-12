@@ -10,7 +10,8 @@
 | `pulsedeck/local_usage.py`, `pulsedeck/local_quota.py` | Incremental event accounting and local quota snapshots |
 | `pulsedeck/codex_rpc.py` | Read-only Reset Credits query; other account access remains blocked |
 | `codex_claude_usage_web.py` | Authenticated HTTP server, report composition and startup options |
-| `codex_usage.py` | Upstream-derived Codex collector, terminal reports and exports |
+| `pulsedeck/codex_reports.py` | Shared local Codex and Reset Credits reports, plus disabled legacy entry points |
+| `codex_usage.py` | Standalone CLI, terminal reports, exports and compatibility imports |
 | `claude_usage.py` | Claude usage metadata and local limit snapshots |
 | `claude_usage_statusline.py` | Optional limit-capture bridge |
 | `claude_usage_refresher.py` | Optional macOS/POSIX refresh automation |
@@ -28,6 +29,16 @@ The browser entry uses the Python standard library. Building the Windows EXE
 requires the pinned desktop dependencies in `requirements-desktop.txt`; the
 finished EXE includes them. Restart after edits. Keep the checkout together;
 copying only an entry-point script is insufficient.
+
+The desktop and browser servers import `pulsedeck.codex_reports` directly.
+Keep terminal formatting and menu dependencies in `codex_usage.py`. The RPC
+adapter formats credit details without importing the CLI.
+
+The HTTP coordinator bounds distinct collectors and shares simultaneous
+requests for the same report, including when its cache lifetime is zero.
+The source cache shares individual results across reports. Its five-minute
+Reset Credits lifetime also applies to failed reads. The local file index
+independently reuses the latest history breakdown after checking file metadata.
 
 ## Tests
 

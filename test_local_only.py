@@ -23,6 +23,8 @@ class LocalOnlyTest(unittest.TestCase):
 
     def test_low_level_account_transports_are_disabled(self):
         with self.assertRaises(CollectionError):
+            codex_usage.load_auth()
+        with self.assertRaises(CollectionError):
             codex_usage.fetch_json("/wham/usage", "dummy", "dummy")
         with self.assertRaises(CollectionError):
             codex_usage.fetch_admin_json("/usage", {}, "dummy")

@@ -76,7 +76,7 @@ const DashboardRefresh = (() => {
       onUpdate(payload);
       return payload;
     }
-    emit();
+    let latest = emit();
     async function worker() {
       while (jobs.length && !settings.signal?.aborted) {
         const name = jobs.shift();
@@ -94,11 +94,11 @@ const DashboardRefresh = (() => {
           failures[name] = {section: name, message};
         }
         pending.delete(name);
-        emit();
+        latest = emit();
       }
     }
     await Promise.all([worker(), worker()]);
-    return emit();
+    return latest;
   }
   return {run};
 })();

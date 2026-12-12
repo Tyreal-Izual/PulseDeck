@@ -124,6 +124,16 @@ class UsageWebSecurityTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["data"], stub_data)
         collector.assert_called_once()
 
+    def test_head_checks_authentication_and_never_collects(self):
+        cookie = self.session_cookie()
+        with patch.object(web, "collect_report") as collect:
+            for path in ("/", "/isambard-maintenance", "/api/sources", "/api/usage"):
+                self.assertEqual(self.request(path, method="HEAD")[0], 403)
+                status, _, body = self.request(path, method="HEAD", cookie=cookie)
+                self.assertEqual(status, 404 if path == "/api/usage" else 200)
+                self.assertEqual(body, b"")
+            collect.assert_not_called()
+
     def test_session_cookie_allows_dashboard_html(self) -> None:
         cookie = self.session_cookie()
         status, _, body = self.request("/", cookie=cookie)
@@ -439,6 +449,38 @@ class ReportCoordinatorTest(unittest.TestCase):
 
         self.assertEqual(calls, 1)
         self.assertEqual(results, [{"ok": True}, {"ok": True}])
+
+    def test_zero_ttl_still_shares_inflight_work_and_releases_failed_slots(self):
+        coordinator = web.ReportCoordinator(cache_seconds=0, max_collectors=1)
+        joined = threading.Event()
+
+        class ObservableFuture(web.Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=3)
+
+        for fail in (False, True):
+            started = threading.Event()
+            joined.clear()
+
+            def collect():
+                started.set()
+                self.assertTrue(joined.wait(3))
+                if fail:
+                    raise ValueError("offline")
+                return 42
+
+            with patch.object(web, "Future", ObservableFuture), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(coordinator.get_or_collect, ("same",), collect)
+                self.assertTrue(started.wait(3))
+                second = pool.submit(coordinator.get_or_collect, ("same",), lambda: 0)
+                for task in (first, second):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "offline"):
+                            task.result(timeout=4)
+                    else:
+                        self.assertEqual(task.result(timeout=4), 42)
+            self.assertEqual(coordinator.get_or_collect(("same",), lambda: 7), 7)
 
     def test_distinct_collection_is_rejected_at_capacity(self) -> None:
         coordinator = web.ReportCoordinator(cache_seconds=30, max_collectors=1)

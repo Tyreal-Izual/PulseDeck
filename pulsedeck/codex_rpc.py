@@ -1,23 +1,21 @@
-"""Read-only Codex app-server adapter, with a bounded per-process cache."""
+"""Read only Reset Credits from the Codex app-server."""
 from __future__ import annotations
 
-import copy
 import json
-import math
 import os
 import queue
 import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
 from . import __version__
+from .local_quota import number
 from .local_usage import timestamp
 
-_lock = threading.Lock()
-_cached = None
-_expires = 0.0
 
 def find_binary() -> Path | None:
     candidates = [os.environ.get("CODEX_BIN"), shutil.which("codex")]
@@ -29,11 +27,11 @@ def find_binary() -> Path | None:
             return Path(candidate)
     return None
 
+
 def read_account(binary: Path, *, reset_credits_only: bool = False) -> dict:
-    """Only initialize and account read methods; never starts a model turn."""
-    from .privacy import ACCOUNT_NETWORK_ENABLED, RESET_CREDITS_NETWORK_ENABLED
-    allowed = RESET_CREDITS_NETWORK_ENABLED if reset_credits_only else ACCOUNT_NETWORK_ENABLED
-    if not allowed:
+    """Reject general account reads even if the credit lookup is enabled."""
+    from .privacy import RESET_CREDITS_NETWORK_ENABLED
+    if not reset_credits_only or not RESET_CREDITS_NETWORK_ENABLED:
         raise RuntimeError("Account network access is disabled in local-only mode.")
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     process = subprocess.Popen(
@@ -65,10 +63,7 @@ def read_account(binary: Path, *, reset_credits_only: bool = False) -> dict:
         process.stdin.flush()
     def request(method, params=None):
         nonlocal sequence
-        allowed_methods = {"initialize", "account/rateLimits/read"}
-        if not reset_credits_only:
-            allowed_methods.add("account/usage/read")
-        if method not in allowed_methods:
+        if method not in {"initialize", "account/rateLimits/read"}:
             raise ValueError("Account method is outside the permitted read scope.")
         sequence += 1
         send({"id": sequence, "method": method, "params": params or {}})
@@ -96,14 +91,7 @@ def read_account(binary: Path, *, reset_credits_only: bool = False) -> dict:
                                              "version": __version__}})
         send({"method": "initialized"})
         limits = request("account/rateLimits/read")
-        if reset_credits_only:
-            # Do not use the returned account quotas or token history for local statistics.
-            return {"limits": {"rateLimitResetCredits": limits.get("rateLimitResetCredits")}}
-        try:
-            usage = request("account/usage/read")
-        except (OSError, ValueError, TimeoutError):
-            usage = {}
-        return {"limits": limits, "usage": usage}
+        return {"limits": {"rateLimitResetCredits": limits.get("rateLimitResetCredits")}}
     finally:
         try:
             process.stdin.close()
@@ -121,27 +109,11 @@ def read_account(binary: Path, *, reset_credits_only: bool = False) -> dict:
         reader.join(timeout=1)
         process.stdout.close()
 
-def account_snapshot() -> dict | None:
-    global _cached, _expires
-    from .privacy import ACCOUNT_NETWORK_ENABLED
-    if not ACCOUNT_NETWORK_ENABLED:
-        return None
-    if os.environ.get("PULSEDECK_CODEX_TRANSPORT", "auto") == "legacy":
-        return None
-    with _lock:
-        if time.monotonic() < _expires:
-            return copy.deepcopy(_cached)
-        binary = find_binary()
-        try:
-            value = read_account(binary) if binary else None
-        except (OSError, ValueError, TimeoutError):
-            value = None
-        _cached = value
-        _expires = time.monotonic() + 60
-        return copy.deepcopy(value)
 
-def number(value):
-    return value if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) else None
+def account_snapshot() -> dict | None:
+    """Compatibility entry point for the retired general account reader."""
+    return None
+
 
 def window(value, now):
     if not isinstance(value, dict):
@@ -153,7 +125,9 @@ def window(value, now):
             "reset_after_seconds": max(0, reset - now) if reset is not None else None,
             "limit_window_seconds": minutes * 60 if minutes is not None else None}
 
+
 def online_report(snapshot: dict) -> dict:
+    """Format an existing snapshot for legacy callers without querying the client."""
     now = time.time()
     limits = snapshot.get("limits", {})
     buckets = limits.get("rateLimitsByLimitId") or {}
@@ -183,11 +157,74 @@ def online_report(snapshot: dict) -> dict:
                 "profile": {"ok": bool(summary), "path": "account/usage/read", "data": {"stats": stats}},
             }}
 
+
+def fmt_dt(dt: datetime | None) -> tuple[str, str, str, float | None]:
+    if dt is None:
+        return ("—", "—", "—", None)
+
+    utc_dt = dt.astimezone(timezone.utc)
+    local_dt = dt.astimezone()
+    now = datetime.now(timezone.utc)
+    delta = utc_dt - now
+    days_remaining = delta.total_seconds() / 86400
+
+    if delta.total_seconds() < 0:
+        remaining = "expired"
+    else:
+        remaining = "in " + fmt_duration_seconds(delta.total_seconds())
+
+    utc_text = utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    local_text = local_dt.strftime("%Y-%m-%d %H:%M:%S %Z %z")
+    return local_text, utc_text, remaining, days_remaining
+
+
+def fmt_duration_seconds(value: Any) -> str:
+    try:
+        seconds = int(float(value))
+    except (TypeError, ValueError):
+        return "—"
+    if seconds < 0:
+        return "expired"
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days} day{'s' if days != 1 else ''}")
+    if hours:
+        parts.append(f"{hours} hr{'s' if hours != 1 else ''}")
+    if minutes and len(parts) < 2:
+        parts.append(f"{minutes} min{'s' if minutes != 1 else ''}")
+    if not parts:
+        parts.append(f"{seconds} sec{'s' if seconds != 1 else ''}")
+    return ", ".join(parts[:2])
+
+
+def normalise_credit_for_json(credit: dict[str, Any]) -> dict[str, Any]:
+    expiry = timestamp(credit.get("expires_at"))
+    granted = timestamp(credit.get("granted_at"))
+    local_expiry, utc_expiry, remaining, days_remaining = fmt_dt(expiry)
+    local_granted, utc_granted, _, _ = fmt_dt(granted)
+    return {
+        "reset_type": credit.get("reset_type"),
+        "status": credit.get("status"),
+        "granted_at": granted.isoformat() if granted else None,
+        "granted_at_local": local_granted,
+        "granted_at_utc": utc_granted,
+        "expires_at": expiry.isoformat() if expiry else None,
+        "expires_at_local": local_expiry,
+        "expires_at_utc": utc_expiry,
+        "time_remaining": remaining,
+        "days_remaining": days_remaining,
+        "redeem_started_at": credit.get("redeem_started_at"),
+        "redeemed_at": credit.get("redeemed_at"),
+    }
+
+
 def resets_report(snapshot: dict) -> dict | None:
     credits = snapshot.get("limits", {}).get("rateLimitResetCredits")
     if not isinstance(credits, dict):
         return None
-    from codex_usage import normalise_credit_for_json
     rows = []
     details = credits.get("credits")
     for row in details if isinstance(details, list) else []:
@@ -199,10 +236,6 @@ def resets_report(snapshot: dict) -> dict | None:
         for field in ("reset_type", "status"):
             if not isinstance(mapped[field], str):
                 mapped[field] = None
-        # Legacy normalization expects an ISO date, whereas RPC returns epoch seconds.
-        for field in ("granted_at", "expires_at"):
-            parsed = timestamp(mapped[field])
-            mapped[field] = parsed.isoformat() if parsed is not None else None
         rows.append(normalise_credit_for_json(mapped))
     count = credits.get("availableCount")
     if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= 2**53 - 1:

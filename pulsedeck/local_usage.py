@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from functools import cached_property
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import threading
+import time
 from .local_quota import codex_snapshot, quota_report
 
 CODEX_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
@@ -80,7 +83,7 @@ class TimeScope:
         if self.name not in RANGES:
             raise ValueError("range must be today, 7d, 30d, or all")
 
-    @property
+    @cached_property
     def start(self):
         days = {"today": 1, "7d": 7, "30d": 30}.get(self.name)
         return self.anchor - timedelta(days=days - 1) if days else None
@@ -185,10 +188,11 @@ class CodexParser:
             self.duplicates += 1
             # Direct per-response evidence supersedes its duplicate cumulative display event.
             if actual and (not old["actual"] or actual["total_tokens"] >= old["actual"]["total_tokens"]):
-                if old["timestamp"] and point["timestamp"]:
-                    point["timestamp"] = min(old["timestamp"], point["timestamp"])
+                if old["timestamp"] and (not point["timestamp"] or old["timestamp"] < point["timestamp"]):
+                    point["timestamp"] = old["timestamp"]
                 if point["model"] == UNKNOWN:
                     point["model"] = old["model"]
+                point["project"] = point["project"] or old["project"]
                 self.points[index] = point
             elif old["actual"] is None and old["last"] is None and last:
                 old["last"] = last
@@ -332,6 +336,15 @@ class IncrementalIndex:
         self.parser_type = parser_type
         self.entries = {}
         self.lock = threading.Lock()
+        # One breakdown per source bounds memory when users change ranges or rankings.
+        self._summary = None
+
+    def summary(self, states, source, top, scope):
+        key = (source, len(states), top, scope, time.tzname, time.timezone, time.altzone)
+        if self._summary is None or self._summary[0] != key:
+            self._summary = (key, summarize_states(states, source, top, scope))
+        # Report adapters pop keys and truncate rows for exports.
+        return deepcopy(self._summary[1])
 
     @staticmethod
     def _hash(handle, start, length, metrics):
@@ -346,6 +359,7 @@ class IncrementalIndex:
         live = {str(path) for path in files}
         # Each source index is scoped to the single root passed by the collector.
         for key in set(self.entries) - live:
+            self._summary = None
             del self.entries[key]
         states = []
         for path in files:
@@ -359,6 +373,7 @@ class IncrementalIndex:
                     metrics["pending_lines"] += int(state.offset < state.size)
                     states.append(state)
                     continue
+                self._summary = None
                 with path.open("rb") as handle:
                     stat = os.fstat(handle.fileno())
                     identity = (stat.st_dev, stat.st_ino)
@@ -379,7 +394,7 @@ class IncrementalIndex:
                         complete = raw.endswith(b"\n")
                         try:
                             obj = json.loads(raw.decode("utf-8"))
-                        except (ValueError, UnicodeError):
+                        except (ValueError, RecursionError):
                             if not complete:
                                 break
                             state.parser.errors += 1
@@ -401,7 +416,9 @@ class IncrementalIndex:
                     states.append(state)
             except OSError:
                 metrics["read_errors"] += 1
-                # Do not present cached deleted/unreadable files as freshly collected data.
+                # An interrupted append may have already mutated the parser.
+                self._summary = None
+                self.entries.pop(key, None)
         return states, metrics
 
 
@@ -417,39 +434,57 @@ def aggregate(home: Path, source: str, top: int = 10, range_name: str = "all", a
     files = sorted({p for folder in folders if folder.exists() for p in folder.rglob("*.jsonl")})
     with index.lock:
         states, metrics = index.scan(files)
-        records = {}
-        duplicates = resets = parse_errors = lines = 0
-        for state in states:
-            rows, count = state.parser.records()
-            resets += count
-            duplicates += state.parser.duplicates + getattr(state.parser, "paired_duplicates", 0)
-            parse_errors += state.parser.errors
-            lines += state.parser.lines
-            for row in rows:
-                old = records.get(row["key"])
-                if old:
-                    duplicates += 1
-                    row = merge_usage_records(old, row)
-                records[row["key"]] = row
-        selected = [r for r in records.values() if scope.includes(r["timestamp"])]
-        result = summarize(selected, source, top, scope)
+        result = index.summary(states, source, top, scope)
         if source == "codex":
-            snapshots = [state.parser.quota_snapshot for state in states if state.parser.quota_snapshot is not None]
+            snapshots = (state.parser.quota_snapshot for state in states if state.parser.quota_snapshot is not None)
             result["rate_limits"] = quota_report(max(snapshots, key=lambda s: s["captured_at_unix_ms"], default=None))
         result.update(available=any(folder.exists() for folder in folders),
-                      source=source, files=len(files), refresh=metrics,
-                      quality={"parse_errors": parse_errors + metrics["read_errors"], "counter_resets": resets,
-                               "duplicates_skipped": duplicates, "pending_lines": metrics["pending_lines"],
-                               "unknown_date_tokens": sum(r["usage"]["total_tokens"] for r in records.values() if r["timestamp"] is None),
-                               "unknown_model_tokens": sum(r["usage"]["total_tokens"] for r in selected if r["model"] == UNKNOWN)},
-                      jsonl_lines_scanned=lines)
+                      source=source, files=len(files), refresh=metrics)
+        result["quality"]["parse_errors"] += metrics["read_errors"]
+        result["quality"]["pending_lines"] = metrics["pending_lines"]
         return result
+
+
+def summarize_states(states, source, top, scope):
+    records = {}
+    duplicates = resets = parse_errors = lines = 0
+    for state in states:
+        rows, count = state.parser.records()
+        resets += count
+        duplicates += state.parser.duplicates + getattr(state.parser, "paired_duplicates", 0)
+        parse_errors += state.parser.errors
+        lines += state.parser.lines
+        for row in rows:
+            old = records.get(row["key"])
+            if old:
+                duplicates += 1
+                row = merge_usage_records(old, row)
+            records[row["key"]] = row
+    selected = [r for r in records.values() if scope.includes(r["timestamp"])]
+    result = summarize(selected, source, top, scope)
+    result["jsonl_lines_scanned"] = lines
+    result["quality"] = {
+        "parse_errors": parse_errors,
+        "counter_resets": resets,
+        "duplicates_skipped": duplicates,
+        "unknown_date_tokens": sum(r["usage"]["total_tokens"] for r in records.values() if r["timestamp"] is None),
+        "unknown_model_tokens": sum(r["usage"]["total_tokens"] for r in selected if r["model"] == UNKNOWN),
+    }
+    return result
 
 
 def summarize(records, source, top, scope):
     fields = CODEX_FIELDS if source == "codex" else CLAUDE_FIELDS
-    total = Counter({key: 0 for key in fields})
-    models, projects, sessions, daily = {}, {}, {}, {}
+    zero = dict.fromkeys(fields, 0)
+    total = Counter(zero)
+
+    def group_row():
+        return {"usage": Counter(zero), "requests": 0, "sessions": set()}
+
+    models = defaultdict(group_row)
+    projects = defaultdict(group_row)
+    sessions = defaultdict(lambda: {**group_row(), "models": set()})
+    daily = defaultdict(group_row)
     latest = None
     for record in records:
         usage, model = record["usage"], record["model"]
@@ -457,19 +492,19 @@ def summarize(records, source, top, scope):
         session = record["session"]
         project = record["project"] or "-"
         for group, key in ((models, model), (projects, project), (sessions, session)):
-            row = group.setdefault(key, {"usage": Counter({k: 0 for k in fields}), "requests": 0, "sessions": set(), "models": set()})
+            row = group[key]
             row["usage"].update(usage)
             row["requests"] += 1
             row["sessions"].add(session)
-            row["models"].add(model)
         when = record["timestamp"]
         meta = sessions[session]
+        meta["models"].add(model)
         if "timestamp" not in meta or (when and (meta["timestamp"] is None or when > meta["timestamp"])):
             meta.update(timestamp=when, file=record["file"], project=project)
         if when is not None:
             latest = max(latest, when) if latest else when
             day = scope.day(when).isoformat()
-            row = daily.setdefault(day, {"usage": Counter({k: 0 for k in fields}), "requests": 0, "sessions": set()})
+            row = daily[day]
             row["usage"].update(usage)
             row["requests"] += 1
             row["sessions"].add(session)
@@ -481,17 +516,18 @@ def summarize(records, source, top, scope):
     if len(ranked_models) > top:
         remainder = ranked_models[top:]
         other = sum(row["usage"]["total_tokens"] for _, row in remainder)
+        session_count = len(set().union(*(row["sessions"] for _, row in remainder)))
         model_rows.append({"model": "__other__", "total_tokens": other, "tokens_used": other,
                            "requests": sum(row["requests"] for _, row in remainder),
-                           "sessions": len(set().union(*(row["sessions"] for _, row in remainder))),
-                           "threads": len(set().union(*(row["sessions"] for _, row in remainder))),
-                           "share": other / total["total_tokens"] * 100, "model_count": len(remainder)})
+                           "sessions": session_count,
+                           "threads": session_count,
+                           "share": other / total["total_tokens"] * 100 if total["total_tokens"] else 0, "model_count": len(remainder)})
     daily_rows = []
     dates = sorted(daily)
     if scope.start:
         dates = [(scope.start + timedelta(days=i)).isoformat() for i in range((scope.anchor - scope.start).days + 1)]
     for day in dates:
-        row = daily.get(day, {"usage": Counter({k: 0 for k in fields}), "requests": 0, "sessions": set()})
+        row = daily[day]
         daily_rows.append({"date": day, **dict(row["usage"]), "requests": row["requests"], "sessions": len(row["sessions"])})
     project_rows = [{"project": short_project(key), **dict(row["usage"]), "requests": row["requests"], "sessions": len(row["sessions"])}
                     for key, row in sorted(projects.items(), key=lambda item: -item[1]["usage"]["total_tokens"])[:top]]

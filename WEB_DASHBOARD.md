@@ -158,6 +158,10 @@ this exposes the server beyond the local machine.
 | `no_costs` | `true`, `1`, `yes` skips Admin costs |
 | `isambard_force_refresh` | Requires authenticated POST and `X-Codex-Usage-Action: force-refresh` |
 
+The legacy `online-usage` and `api-usage` reports return a disabled status.
+The server accepts the old Admin parameters for compatibility and never sends
+an Admin request.
+
 Combined `all` / `codex-usage` API responses remain complete snapshots for existing
 clients. Progressive rendering is a browser behavior using the individual reports.
 

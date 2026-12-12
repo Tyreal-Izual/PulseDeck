@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from usage_common import resolve_claude_home, resolve_snapshot_path
+from usage_common import local_now_text, resolve_claude_home, resolve_snapshot_path
 from pulsedeck.local_usage import aggregate as aggregate_events, timestamp as parse_timestamp
 from pulsedeck.local_quota import number as finite_number
 
@@ -31,10 +31,6 @@ DEFAULT_STALE_SECONDS = 15 * 60
 
 
 CLAUDE_HOME = resolve_claude_home()
-
-
-def local_now_text() -> str:
-    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z %z")
 
 
 def local_timestamp_text(value: Any) -> str | None:

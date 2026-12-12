@@ -118,7 +118,7 @@ class Runtime:
                  state_path: Path | None = None, presentation: str = "browser", on_activate=None,
                  on_stop=None):
         import codex_claude_usage_web as web
-        import codex_usage
+        from .codex_reports import CODEX_HOME
 
         class Handler(web.UsageWebHandler):
             def do_GET(handler):
@@ -157,7 +157,7 @@ class Runtime:
         token = secrets.token_urlsafe(32)
         options = dict(access_token=token, allowed_hosts=[], max_workers=8,
                        max_collectors=4, cache_seconds=5,
-                       enabled_sources=resolve_sources(sources, codex_usage.CODEX_HOME),
+                       enabled_sources=resolve_sources(sources, CODEX_HOME),
                        cache_dir=cache_directory())
         try:
             self.server = web.create_server("127.0.0.1", port, **options)

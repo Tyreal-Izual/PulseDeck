@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from pulsedeck.local_usage import (
     CODEX_INDEX, CLAUDE_INDEX, TimeScope, aggregate, counts, timestamp,
@@ -86,6 +87,12 @@ class LocalUsageTest(unittest.TestCase):
     def test_same_snapshot_after_turn_switch_does_not_repeat_last_usage(self):
         self.write([context(), snapshot(10, 10), context("model-b", "turn-b"), snapshot(10, 10)])
         self.assertEqual(self.collect()["token_totals"]["total_tokens"], 10)
+
+    def test_larger_duplicate_without_date_keeps_known_attribution(self):
+        self.write([context(), direct(10, 10, "r1"), direct(15, 15, "r1", None)])
+        result = self.collect(scope="today")
+        self.assertEqual(result["token_totals"]["total_tokens"], 15)
+        self.assertEqual(result["quality"]["unknown_date_tokens"], 0)
 
     def test_direct_without_cumulative_does_not_double_count_later_snapshot(self):
         row = direct(100, 100, "r1")
@@ -181,6 +188,51 @@ class LocalUsageTest(unittest.TestCase):
         state = CLAUDE_INDEX.entries[str(path)]
         self.assertNotIn("PRIVATE_SENTINEL", repr(vars(state.parser)))
         self.assertEqual(len(state.head), 32)
+
+    def test_unchanged_history_reuses_breakdowns_but_refreshes_quota_and_metrics(self):
+        event = snapshot(10, 10)
+        now = timestamp(event["timestamp"]).timestamp()
+        event["payload"]["rate_limits"] = {
+            "primary": {"window_minutes": 300, "used_percent": 10, "resets_at": now + 1000}}
+        self.write([context(), event])
+        with patch("pulsedeck.local_quota.time.time", return_value=now):
+            first = self.collect()
+        first["daily_usage"].clear()
+        first["token_totals"]["total_tokens"] = 999
+        with patch("pulsedeck.local_usage.summarize_states", side_effect=AssertionError("recount")), \
+             patch("pulsedeck.local_quota.time.time", return_value=now + 901):
+            second = self.collect()
+        self.assertTrue(second["rate_limits"]["stale"])
+        self.assertEqual(second["rate_limits"]["five_hour"]["reset_after_seconds"], 99)
+        self.assertEqual(second["token_totals"]["total_tokens"], 10)
+        self.assertEqual(second["daily_usage"][0]["total_tokens"], 10)
+        self.assertEqual(second["refresh"]["files_reused"], 1)
+        self.assertEqual(second["refresh"]["lines_parsed"], 0)
+
+    def test_breakdown_cache_tracks_rank_limit_and_calendar_anchor(self):
+        self.write([claude(str(i), model=str(i)) for i in range(3)], source="claude")
+        self.assertEqual(self.collect("claude", "today", 1)["by_model"][-1]["model"], "__other__")
+        self.assertEqual(len(self.collect("claude", "today", 3)["by_model"]), 3)
+        earlier = aggregate(self.home, "claude", 3, "today", "2026-11-04")
+        self.assertEqual(earlier["unique_usage_records"], 0)
+
+    def test_interrupted_append_discards_partial_state_and_recovers(self):
+        path = self.write([claude("first")], source="claude")
+        self.collect("claude")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(claude("second")) + "\n")
+        with patch.object(CLAUDE_INDEX, "_hash", side_effect=OSError("unreadable")):
+            failed = self.collect("claude")
+        self.assertEqual(failed["unique_usage_records"], 0)
+        self.assertEqual(failed["quality"]["parse_errors"], 1)
+        recovered = self.collect("claude")
+        self.assertEqual(recovered["unique_usage_records"], 2)
+        self.assertEqual(recovered["quality"]["parse_errors"], 0)
+        self.assertEqual(recovered["refresh"]["files_rebuilt"], 1)
+
+    def test_zero_token_model_remainder_has_zero_share(self):
+        self.write([context(), direct(0, 0, "r1"), context("other", "turn-b"), direct(0, 0, "r2")])
+        self.assertEqual([row["share"] for row in self.collect(top=1)["by_model"]], [0, 0])
 
     def test_partial_utf8_line_is_retried_without_losing_previous_rows(self):
         path = self.write([claude("m1")], source="claude")

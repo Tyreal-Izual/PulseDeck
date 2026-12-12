@@ -18,16 +18,17 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import Future
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 from pathlib import Path
-from usage_common import CollectionError, cache_directory
+from usage_common import CollectionError, cache_directory, local_now_text, non_negative_int, positive_int
 from usage_sources import SOURCES, SourceCache, check_environment, resolve_sources
 from dashboard_assets import asset_text, load_page
 from pulsedeck.local_usage import make_scope
-import codex_usage
+from pulsedeck import codex_reports as codex_usage
 import claude_usage
 import isambard_status
 import codex_radar
@@ -68,10 +69,10 @@ class ReportCoordinator:
         if max_collectors < 1:
             raise ValueError("max_collectors must be at least one")
         self.cache_seconds = cache_seconds
-        self._condition = threading.Condition()
+        self._lock = threading.Lock()
         self._entries: dict[tuple[Any, ...], tuple[float, Any]] = {}
-        self._inflight: set[tuple[Any, ...]] = set()
-        self._collector_slots = threading.BoundedSemaphore(max_collectors)
+        self._inflight: dict[tuple[Any, ...], Future] = {}
+        self._max_collectors = max_collectors
         self._force_refresh_blocked_until = 0.0
 
     def get_or_collect(
@@ -81,60 +82,44 @@ class ReportCoordinator:
         *,
         force_refresh: bool = False,
     ) -> Any:
-        while True:
-            with self._condition:
-                now = time.monotonic()
-                self._entries = {
-                    entry_key: entry
-                    for entry_key, entry in self._entries.items()
-                    if entry[0] > now
-                }
-                cached = self._entries.get(key)
-                if cached:
-                    return cached[1]
-                if key in self._inflight:
-                    self._condition.wait()
-                    continue
+        with self._lock:
+            now = time.monotonic()
+            cached = self._entries.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+            pending = self._inflight.get(key)
+            if pending is None:
                 if force_refresh and now < self._force_refresh_blocked_until:
                     raise CollectionBusy(
                         "force refresh is cooling down",
-                        retry_after=math.ceil(
-                            self._force_refresh_blocked_until - now
-                        ),
+                        retry_after=math.ceil(self._force_refresh_blocked_until - now),
                     )
-                if not self._collector_slots.acquire(blocking=False):
+                if len(self._inflight) >= self._max_collectors:
                     raise CollectionBusy("collection capacity is exhausted")
-                self._inflight.add(key)
+                future = self._inflight[key] = Future()
                 if force_refresh:
-                    self._force_refresh_blocked_until = (
-                        now + FORCE_REFRESH_COOLDOWN_SECONDS
-                    )
-                break
+                    self._force_refresh_blocked_until = now + FORCE_REFRESH_COOLDOWN_SECONDS
 
+        # Matching callers share the result even when completed-report caching is off.
+        if pending is not None:
+            return pending.result()
         try:
             value = collector()
-        except BaseException:
-            with self._condition:
-                self._inflight.discard(key)
-                self._collector_slots.release()
-                self._condition.notify_all()
+        except BaseException as exc:
+            future.set_exception(exc)
             raise
-
-        with self._condition:
-            cache_seconds = (
-                FORCE_REFRESH_COOLDOWN_SECONDS
-                if force_refresh
-                else self.cache_seconds
-            )
-            if cache_seconds:
-                self._entries[key] = (
-                    time.monotonic() + cache_seconds,
-                    value,
-                )
-            self._inflight.discard(key)
-            self._collector_slots.release()
-            self._condition.notify_all()
-        return value
+        else:
+            seconds = FORCE_REFRESH_COOLDOWN_SECONDS if force_refresh else self.cache_seconds
+            if seconds:
+                with self._lock:
+                    now = time.monotonic()
+                    self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
+                    self._entries[key] = (now + seconds, value)
+            future.set_result(value)
+            return value
+        finally:
+            with self._lock:
+                del self._inflight[key]
 
 
 def normalise_host(value: str) -> str:
@@ -260,6 +245,7 @@ INDEX_HTML = INDEX_HTML.replace("__RADAR_STYLE__", codex_radar.STYLE).replace(
 
 
 MAINTENANCE_HTML = load_page("maintenance")
+MAINTENANCE_BYTES = MAINTENANCE_HTML.encode("utf-8")
 
 
 def positive_int_query(
@@ -312,7 +298,7 @@ def safe_collect(
     return (
         {
             "ok": False,
-            "retrieved_at_local": codex_usage.local_now_text(),
+            "retrieved_at_local": local_now_text(),
             "error": {"message": message},
         },
         {"section": section, "message": message},
@@ -328,8 +314,8 @@ def collect_report(
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Compose reports from the same source collectors used by progressive UI requests."""
     range_anchor = range_anchor or date.today().isoformat()
-    api_args = argparse.Namespace(days=days, top=top, bucket_width=bucket_width,
-                                  limit=limit, group_by=group_by, no_costs=no_costs)
+    local_params = (top, range_name, range_anchor)
+
     def local() -> dict[str, Any]:
         return codex_usage.collect_local_usage(codex_usage.CODEX_HOME, top_n=top,
                                               range_name=range_name, anchor=range_anchor)
@@ -337,16 +323,15 @@ def collect_report(
     # name -> source, TTL, cache parameters, collector
     collectors = {
         "reset_credits": ("codex", codex_usage.RESET_CREDITS_REFRESH_SECONDS, (), codex_usage.collect_resets),
-        "local_usage": ("codex", 5, (top, range_name, range_anchor or date.today().isoformat()), local),
+        "local_usage": ("codex", 5, local_params, local),
         "online_usage": ("codex", 60, (), codex_usage.collect_online_usage),
-        "claude_usage": ("claude", 5, (top, range_name, range_anchor or date.today().isoformat()),
+        "claude_usage": ("claude", 5, local_params,
                          lambda: claude_usage.collect_usage(top_n=top, days=days,
                                                            range_name=range_name, anchor=range_anchor)),
         "isambard_status": ("isambard", 30, (), lambda: isambard_status.collect_status(
             cache_path=(cache_dir or cache_directory()) / "isambard_status_snapshot.json",
             force_refresh=isambard_force_refresh)),
-        "api_usage": ("codex", 60, (days, top, bucket_width, limit, tuple(group_by), no_costs),
-                      lambda: codex_usage.collect_api_usage(api_args)),
+        "api_usage": ("codex", 0, (), None),  # Disabled report retained for API compatibility.
     }
     reports = {
         "all": ("reset_credits", "local_usage", "online_usage", "claude_usage", "isambard_status"),
@@ -358,11 +343,11 @@ def collect_report(
     if report not in reports:
         message = f"unknown report: {report}"
         return {"ok": False, "error": {"message": message}}, [{"section": "request", "message": message}]
-    data: dict[str, Any] = {"retrieved_at_local": codex_usage.local_now_text()}
+    data: dict[str, Any] = {"retrieved_at_local": local_now_text()}
     errors = []
     for name in reports[report]:
         source, ttl, params, collector = collectors[name]
-        if source not in enabled_sources or (name == "api_usage" and not codex_usage.admin_api_key()):
+        if source not in enabled_sources or collector is None:
             result, error = {"ok": True, "disabled": True, "source": source}, None
         elif source_cache is None:
             result, error = safe_collect(name, collector)
@@ -379,7 +364,7 @@ def collect_report(
 
 
 def json_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def report_has_error(data: Any) -> bool:
@@ -515,75 +500,44 @@ class UsageWebHandler(BaseHTTPRequestHandler):
         return True
 
     def do_HEAD(self) -> None:  # noqa: N802 - http.server API name.
-        parsed = urllib.parse.urlparse(self.path)
-        if self.reject_untrusted_host(include_body=False):
-            return
-        if self.bootstrap_session(parsed, include_body=False):
-            return
-        if parsed.path in {
-            "/",
-            "/index.html",
-            "/isambard-maintenance",
-            "/api/usage",
-            "/api/codex-radar",
-            "/api/sources",
-        } and self.reject_missing_access(include_body=False):
-            return
-        if parsed.path in {"/", "/index.html"}:
-            self.send_html(include_body=False)
-            return
-        if parsed.path == "/isambard-maintenance":
-            self.send_maintenance_html(include_body=False)
-            return
-        if parsed.path == "/healthz":
-            self.send_json({"ok": True, "time": time.time()}, include_body=False)
-            return
-        if parsed.path == "/api/sources":
-            self.send_json(self.source_settings(), include_body=False)
-            return
-        if parsed.path == "/api/codex-radar":
-            self.send_json(self.radar_snapshot(), include_body=False)
-            return
-        self.send_json({"ok": False, "error": "not found"}, status=404, include_body=False)
+        self.serve_read(include_body=False)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API name.
+        self.serve_read(include_body=True)
+
+    def serve_read(self, *, include_body: bool) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if self.reject_untrusted_host(include_body=True):
+        if self.reject_untrusted_host(include_body=include_body):
             return
-        if self.bootstrap_session(parsed, include_body=True):
+        if self.bootstrap_session(parsed, include_body=include_body):
             return
-        if parsed.path in {
-            "/",
-            "/index.html",
-            "/isambard-maintenance",
-            "/api/usage",
-            "/api/codex-radar",
-            "/api/sources",
-        } and self.reject_missing_access(include_body=True):
+        path = parsed.path
+        if path == "/healthz":
+            self.send_json({"ok": True, "time": time.time()}, include_body=include_body)
             return
-        if parsed.path in {"/", "/index.html"}:
-            self.send_html()
-            return
-        if parsed.path == "/isambard-maintenance":
-            self.send_maintenance_html()
-            return
-        if parsed.path == "/api/usage":
-            self.send_usage(parsed.query)
-            return
-        if parsed.path == "/api/sources":
-            self.send_json(self.source_settings())
-            return
-        if parsed.path == "/api/codex-radar":
-            self.send_json(self.radar_snapshot())
-            return
-        if parsed.path == "/healthz":
-            self.send_json({"ok": True, "time": time.time()})
-            return
-        if parsed.path == "/favicon.ico":
+        if path == "/favicon.ico" and include_body:
             self.send_response(204)
             self.end_headers()
             return
-        self.send_json({"ok": False, "error": "not found"}, status=404)
+        if path not in {"/", "/index.html", "/isambard-maintenance", "/api/usage",
+                        "/api/sources", "/api/codex-radar"}:
+            self.send_json({"ok": False, "error": "not found"}, status=404, include_body=include_body)
+            return
+        if self.reject_missing_access(include_body=include_body):
+            return
+        if path in {"/", "/index.html"}:
+            self.send_html(include_body=include_body)
+        elif path == "/isambard-maintenance":
+            self.send_body(MAINTENANCE_BYTES, "text/html", include_body=include_body)
+        elif path == "/api/sources":
+            self.send_json(self.source_settings(), include_body=include_body)
+        elif path == "/api/codex-radar":
+            self.send_json(self.radar_snapshot(), include_body=include_body)
+        elif include_body:
+            self.send_usage(parsed.query)
+        else:
+            # HEAD must never trigger collection or a client launch.
+            self.send_json({"ok": False, "error": "not found"}, status=404, include_body=False)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API name.
         parsed = urllib.parse.urlparse(self.path)
@@ -657,29 +611,7 @@ class UsageWebHandler(BaseHTTPRequestHandler):
                              "defaultReport": self.server.default_report,
                              "adminEnabled": bool(codex_usage.admin_api_key())})
         body = INDEX_HTML.replace("__DASHBOARD_CONFIG__", config).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if include_body:
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # Browser navigation or a source switch cancelled this response.
-
-    def send_maintenance_html(self, include_body: bool = True) -> None:
-        body = MAINTENANCE_HTML.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if include_body:
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # Browser navigation or a source switch cancelled this response.
+        self.send_body(body, "text/html", include_body=include_body)
 
     def send_usage(self, raw_query: str, *, allow_force_refresh: bool = False) -> None:
         query = urllib.parse.parse_qs(raw_query)
@@ -774,7 +706,7 @@ class UsageWebHandler(BaseHTTPRequestHandler):
         payload = {
             "ok": not errors and not report_has_error(data),
             "report": report,
-            "served_at_local": codex_usage.local_now_text(),
+            "served_at_local": local_now_text(),
             "settings": {
                 "scope": scope.as_dict(),
                 "top": top,
@@ -798,9 +730,18 @@ class UsageWebHandler(BaseHTTPRequestHandler):
         include_body: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        body = json_bytes(payload)
+        self.send_body(json_bytes(payload), "application/json", status, include_body, extra_headers)
+
+    def send_body(
+        self,
+        body: bytes,
+        media_type: str,
+        status: int = 200,
+        include_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", f"{media_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -861,26 +802,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-workers",
-        type=codex_usage.positive_int,
+        type=positive_int,
         default=DEFAULT_MAX_WORKERS,
         help=f"Maximum simultaneous HTTP requests. Default: {DEFAULT_MAX_WORKERS}.",
     )
     parser.add_argument(
         "--max-collectors",
-        type=codex_usage.positive_int,
+        type=positive_int,
         default=DEFAULT_MAX_COLLECTORS,
         help=f"Maximum distinct report collections. Default: {DEFAULT_MAX_COLLECTORS}.",
     )
     parser.add_argument(
         "--cache-seconds",
-        type=codex_usage.non_negative_int,
+        type=non_negative_int,
         default=DEFAULT_REPORT_CACHE_SECONDS,
         help=(
             "Seconds to reuse a completed report and coalesce identical work. "
             f"Default: {DEFAULT_REPORT_CACHE_SECONDS}."
         ),
     )
-    parser.add_argument("--days", type=codex_usage.positive_int, default=DEFAULT_DAYS, help="Local daily rows to display (1-365); configured only at startup.")
+    parser.add_argument("--days", type=positive_int, default=DEFAULT_DAYS, help="Local daily rows to display (1-365); configured only at startup.")
     parser.add_argument("--sources", default="auto", help="auto detects local Codex/Claude and enables Isambard/Radar; or supply all or a comma-separated initial selection")
     parser.add_argument("--default-report", default="all", choices=["all", "codex-usage", "claude-usage", "isambard-status"])
     parser.add_argument("--cache-dir", type=Path, default=cache_directory(), help="Directory for public-source caches (or CODEX_USAGE_CACHE_DIR).")

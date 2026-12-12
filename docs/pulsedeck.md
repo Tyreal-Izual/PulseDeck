@@ -8,6 +8,7 @@
 
 - `pulsedeck/modules.py`: module catalog, data kinds, report identifiers and refresh policies.
 - `pulsedeck/privacy.py`: blocks general account-network collection and controls the narrow reset-credit exception.
+- `pulsedeck/codex_reports.py` provides the Codex data shared by the CLI and dashboard.
 - `pulsedeck/codex_rpc.py`: app-server reader, restricted to rate-limit reads when used for Reset Credits.
 - `pulsedeck/runtime.py`: loopback server lifecycle, authenticated control, OS single-instance lock.
 - `pulsedeck/__main__.py`: browser launcher, background process, diagnostics and stop commands.

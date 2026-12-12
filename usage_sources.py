@@ -46,15 +46,20 @@ class SourceCache:
             while key in self._inflight:
                 self._condition.wait()
             now = self._clock()
-            self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
             cached = self._entries.get(key)
-            if cached is not None and not force:
-                return copy.deepcopy(cached[1])
-            self._inflight.add(key)
+            hit = cached is not None and cached[0] > now and not force
+            if not hit:
+                self._inflight.add(key)
+        # Cached snapshots are private and never mutated. Copy outside the shared lock.
+        if hit:
+            return copy.deepcopy(cached[1])
         try:
             result = collect()
+            snapshot = copy.deepcopy(result)
             with self._condition:
-                self._entries[key] = (self._clock() + seconds, copy.deepcopy(result))
+                now = self._clock()
+                self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
+                self._entries[key] = (now + seconds, snapshot)
             return result
         finally:
             with self._condition:

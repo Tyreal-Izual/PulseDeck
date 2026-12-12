@@ -73,6 +73,21 @@ class CodexLocalReportTest(unittest.TestCase):
             args.func(args)
         self.assertEqual(export.call_args.kwargs['output_dir'], self.home)
 
+    def test_daily_export_limit_applies_to_both_views_without_changing_totals(self):
+        rows = [{"date": "2026-10-01"}, {"date": "2026-10-02"}]
+        data = {"sessions": {"daily_usage": rows}, "usage": {"daily_usage": rows, "token_totals": {"total_tokens": 9}}}
+        codex.limit_local_usage_days(data, 1)
+        for key in ("sessions", "usage"):
+            self.assertEqual(data[key]["daily_usage"], rows[-1:])
+        self.assertEqual(data["usage"]["token_totals"]["total_tokens"], 9)
+
+    def test_legacy_commands_accept_old_flags_and_report_disabled(self):
+        for argv in (["online-usage", "--top", "2"], ["api-usage", "--bucket-width", "1h",
+                     "--group-by", "project_id", "--limit", "20", "--no-costs"]):
+            with self.subTest(argv=argv), patch.object(codex, "print_json") as output:
+                codex.main([*argv, "--json"])
+                self.assertTrue(output.call_args.args[0]["disabled"])
+
     def test_cli_failure_retains_clean_exit_message(self):
         import os
         env = {**os.environ, 'CODEX_HOME': str(self.home / 'missing')}

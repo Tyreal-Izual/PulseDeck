@@ -83,6 +83,13 @@ the suffix plus at most 1,024 bytes of anchor checks. Truncation, replacement,
 changed anchors and completed unterminated lines rebuild the affected file.
 Incomplete JSON/UTF-8 trailing lines are retried on the next append.
 
+Each source keeps one history summary in memory. After checking the files,
+the index reuses the summary if the range, anchor date, timezone and ranking
+limit still match. File changes, removals and read failures invalidate it.
+An interrupted append discards the affected parser so the next successful
+scan rebuilds that file. Each scan refreshes file diagnostics and computes
+quota age and countdowns separately from the history summary.
+
 This is optimized for append-only logs. An in-place edit that preserves file
 identity, size and mtime, or changes only the middle while preserving append
 anchors, is not guaranteed to be detected until restart. Restarting rebuilds

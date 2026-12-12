@@ -37,6 +37,8 @@ class ProgressiveRefreshTest(unittest.TestCase):
         ''')
         self.assertTrue(any(u['data'].get('local_usage') and 'isambard_status' in u['pending'] for u in result['updates']))
         self.assertFalse(result['last']['pending'])
+        self.assertEqual([len(u['pending']) for u in result['updates']], [3, 2, 1, 0])
+        self.assertEqual(result['updates'][-1], result['last'])
         self.assertTrue(result['last']['ok'])
         for request in result['requests']:
             self.assertEqual(request['method'], 'POST' if request['report']=='isambard-status' else 'GET')
@@ -58,6 +60,15 @@ class ProgressiveRefreshTest(unittest.TestCase):
         self.assertEqual(result['last']['errors'], [{'section':'claude_usage','message':'unreadable'}])
         self.assertTrue(result['last']['data']['isambard_status']['disabled'])
         self.assertTrue(result['last']['data']['reset_credits']['disabled'])
+
+    def test_fully_disabled_report_emits_once(self):
+        result = self.run_js("""
+        const updates = [];
+        DashboardRefresh.run({report:'all', sources:[]}, p => updates.push(p))
+          .then(last => process.stdout.write(JSON.stringify({updates, last})));
+        """)
+        self.assertEqual(result['updates'], [result['last']])
+        self.assertFalse(result['last']['pending'])
 
     def test_inflight_requests_are_bounded(self):
         result = self.run_js('''
